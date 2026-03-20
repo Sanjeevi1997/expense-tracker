@@ -1,15 +1,7 @@
 """
-report_generator.py - Modern redesigned PDF expense report.
-
-Design highlights:
-  - Dark-slate header with orange accent line
-  - KPI metric cards (4 per row, coloured top stripes)
-  - Side-by-side donut + gradient bar chart
-  - Clean category table with subtle alternating rows
-  - Key-insights grid
-  - Priority-coloured recommendation cards with left border
+report_generator.py - Premium dark-themed PDF expense report.
+Every section is rendered as a matplotlib image for full visual control.
 """
-
 from __future__ import annotations
 
 import io
@@ -18,125 +10,197 @@ from datetime import date
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import matplotlib.ticker
+import numpy as np
 import pandas as pd
+from matplotlib.patches import FancyBboxPatch, Rectangle, Ellipse, Circle
 
-from reportlab.lib import colors
 from reportlab.lib.colors import HexColor
-from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
 from reportlab.platypus import (
-    BaseDocTemplate, Frame, Image, KeepTogether,
-    PageBreak, PageTemplate, Paragraph, Spacer, Table, TableStyle,
+    BaseDocTemplate, Frame, Image, PageBreak,
+    PageTemplate, Spacer, Table, TableStyle,
 )
-from reportlab.platypus.flowables import HRFlowable
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 
 import config
 
-# ── Colour palette ────────────────────────────────────────────────────────────
-PRIMARY   = HexColor("#1B3A6B")
-DARK_BG   = HexColor("#0F172A")
-ACCENT    = HexColor("#F97316")
-SUCCESS   = HexColor("#059669")
-DANGER    = HexColor("#DC2626")
-TEAL      = HexColor("#0284C7")
-PURPLE    = HexColor("#7C3AED")
-AMBER     = HexColor("#D97706")
-ROSE      = HexColor("#E11D48")
-CARD_BG   = HexColor("#F8FAFC")
-STRIPE_BG = HexColor("#EFF6FF")
-WHITE     = colors.white
-DARK_TEXT = HexColor("#1E293B")
-MUTED     = HexColor("#64748B")
-BORDER    = HexColor("#E2E8F0")
-LGREY     = HexColor("#CBD5E1")
+# ── Fonts ─────────────────────────────────────────────────────────────────────
+_FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+pdfmetrics.registerFont(TTFont("DVS",  os.path.join(_FONTS_DIR, "DejaVuSans.ttf")))
+pdfmetrics.registerFont(TTFont("DVSB", os.path.join(_FONTS_DIR, "DejaVuSans-Bold.ttf")))
 
-# KPI card top-stripe accent colours (8 cards, 4 per row)
-_ACCENTS = [ACCENT, TEAL, SUCCESS, PRIMARY, PURPLE, AMBER, DANGER, ROSE]
+# ── Design tokens  (light base theme) ────────────────────────────────────────
+C_NAVY     = "#1B3A5C"   # dark navy  — banners, header bg, table headers
+C_CARD     = "#FFFFFF"   # card background — white
+C_BLUE     = "#2A5298"   # medium blue accent
+C_SKY      = "#2980B9"   # sky blue
+C_GOLD     = "#E8A020"   # gold accent
+C_GREEN    = "#1E8449"   # positive / savings
+C_RED      = "#C0392B"   # danger / high priority
+C_AMBER    = "#D68910"   # warning / medium priority
+C_WHITE    = "#FFFFFF"
+C_OFFWHITE = "#F5F8FB"   # page / section background
+C_MUTED    = "#64748B"   # muted text
+C_BORDER   = "#C5D3E0"   # borders
+C_LIGHT    = "#DCE9F5"   # alternating row tint
+C_TEXT     = "#1E2A38"   # primary dark text
 
-# Chart colour palette
+PAGE_W, PAGE_H = A4
+MARGIN = 1.5 * cm
+
 _PALETTE = [
-    "#1B3A6B", "#F97316", "#059669", "#0284C7",
-    "#7C3AED", "#D97706", "#DC2626", "#E11D48",
-    "#0F766E", "#92400E",
+    "#4FACDE", "#F5B731", "#2ECC71", "#E74C3C",
+    "#9B59B6", "#F39C12", "#1ABC9C", "#E67E22",
+    "#3498DB", "#E91E63",
 ]
 
-
-# ── Style sheet ───────────────────────────────────────────────────────────────
-
-def _build_styles() -> dict:
-    ff = "Helvetica"
-    B  = ff + "-Bold"
-
-    def ps(name, **kw) -> ParagraphStyle:
-        kw.setdefault("fontName", ff)
-        return ParagraphStyle(name, **kw)
-
-    return {
-        # Header
-        "h_title":     ps("HT",  fontSize=22, textColor=WHITE,
-                          alignment=TA_CENTER, fontName=B, leading=28),
-        "h_sub":       ps("HS",  fontSize=9.5, textColor=HexColor("#94A3B8"),
-                          alignment=TA_CENTER, leading=14),
-        "h_date":      ps("HD",  fontSize=8,   textColor=HexColor("#64748B"),
-                          alignment=TA_CENTER, leading=12),
-        # KPI cards
-        "kpi_lbl":     ps("KL",  fontSize=7.5, textColor=MUTED,
-                          leading=10, spaceAfter=0),
-        "kpi_val":     ps("KV",  fontSize=16,  textColor=DARK_TEXT,
-                          fontName=B, leading=20, spaceAfter=0),
-        "kpi_val_sm":  ps("KVS", fontSize=13,  textColor=DARK_TEXT,
-                          fontName=B, leading=16, spaceAfter=0),
-        "kpi_pos":     ps("KP",  fontSize=16,  textColor=SUCCESS,
-                          fontName=B, leading=20, spaceAfter=0),
-        "kpi_neg":     ps("KN",  fontSize=16,  textColor=DANGER,
-                          fontName=B, leading=20, spaceAfter=0),
-        # Sections
-        "section":     ps("SC",  fontSize=11,  textColor=PRIMARY,
-                          fontName=B, spaceBefore=4, spaceAfter=2, leading=15),
-        # Body
-        "body":        ps("BD",  fontSize=9,   textColor=DARK_TEXT,
-                          spaceAfter=4, leading=14),
-        # Table
-        "th":          ps("TH",  fontSize=8,   textColor=WHITE,
-                          fontName=B, leading=12),
-        "td":          ps("TD",  fontSize=8.5, textColor=DARK_TEXT, leading=12),
-        "td_r":        ps("TDR", fontSize=8.5, textColor=DARK_TEXT,
-                          alignment=TA_RIGHT, leading=12),
-        "td_m":        ps("TDM", fontSize=7.5, textColor=MUTED, leading=11),
-        "td_pct":      ps("TDP", fontSize=8.5, textColor=PRIMARY,
-                          fontName=B, alignment=TA_RIGHT, leading=12),
-        # Insights
-        "ins_lbl":     ps("IL",  fontSize=7.5, textColor=MUTED, leading=10),
-        "ins_val":     ps("IV",  fontSize=9.5, textColor=DARK_TEXT,
-                          fontName=B, leading=13),
-        # Recommendations
-        "rec_cat":     ps("RC",  fontSize=10,  textColor=DARK_TEXT,
-                          fontName=B, leading=14),
-        "rec_badge":   ps("RB",  fontSize=7,   textColor=WHITE,
-                          fontName=B, alignment=TA_CENTER, leading=10),
-        "rec_saving":  ps("RS",  fontSize=9,   textColor=SUCCESS,
-                          fontName=B, alignment=TA_RIGHT, leading=13),
-        "rec_body":    ps("RBD", fontSize=8.5, textColor=DARK_TEXT, leading=13),
-        # Footer
-        "footer":      ps("FT",  fontSize=7.5, textColor=MUTED,
-                          alignment=TA_CENTER),
-    }
+FONT      = "DejaVu Sans"
+C_SHADOW  = "#00000014"
+BS_ROUND  = "round,pad=0.07"
+BS_ROUND2 = "round,pad=0.08"
 
 
-# ── Chart helpers ─────────────────────────────────────────────────────────────
+def _to_img(fig, width_pt: float, aspect: float) -> Image:
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=180, bbox_inches="tight",
+                facecolor=fig.get_facecolor())
+    plt.close(fig)
+    buf.seek(0)
+    return Image(buf, width=width_pt, height=width_pt * aspect)
 
-def _donut_chart_image(cat_df: pd.DataFrame, width_pt: float) -> Image:
-    """Modern donut chart — categories with percentage labels, no heavy legend."""
+
+# ── 1. Header ─────────────────────────────────────────────────────────────────
+def _header_image(summary: dict) -> Image:
+    today   = date.today().strftime("%d %B %Y")
+    d_range = summary.get("date_range_days", 0)
+    W, H    = 11.0, 2.4
+
+    fig, ax = plt.subplots(figsize=(W, H), facecolor=C_NAVY)
+    ax.set_xlim(0, W); ax.set_ylim(0, H); ax.axis("off")
+    ax.set_facecolor(C_NAVY)
+
+    # Background geometry – right side only
+    ax.add_patch(Circle((9.8, 1.2), 2.1, color=C_BLUE,  alpha=0.45, zorder=1))
+    ax.add_patch(Circle((8.4, 2.6), 1.4, color="#0A1628", alpha=0.80, zorder=1))
+    ax.add_patch(Circle((10.8, 0.1), 1.0, color=C_SKY,  alpha=0.10, zorder=1))
+    for k in range(6):
+        ax.plot([5.8, W + 0.2], [0.35 + k * 0.35, 0.35 + k * 0.35],
+                color=C_SKY, alpha=0.04 + k * 0.015, lw=0.7, zorder=2)
+
+    # Hard clip: cover x=0..5.7 so geometry never bleeds into text zone
+    ax.add_patch(Rectangle((0, 0), 5.75, H, color=C_NAVY, zorder=10))
+
+    # Gold left accent bar
+    ax.add_patch(Rectangle((0, 0), 0.20, H, color=C_GOLD, zorder=11))
+
+    # Text
+    ax.text(0.42, 1.55, "PERSONAL EXPENSE",
+            fontsize=28, fontweight="bold", color=C_WHITE,
+            va="center", ha="left", zorder=12, fontfamily=FONT)
+    ax.text(0.42, 0.96, "REPORT",
+            fontsize=28, fontweight="bold", color=C_GOLD,
+            va="center", ha="left", zorder=12, fontfamily=FONT)
+    ax.text(0.42, 0.36,
+            f"Comprehensive Financial Analysis  ·  Generated {today}  ·  {d_range}-day period",
+            fontsize=8.5, color=C_MUTED,
+            va="center", ha="left", zorder=12, fontfamily=FONT)
+
+    ax.axhline(y=0.07, xmin=0, xmax=1, color=C_GOLD, lw=3, zorder=13)
+
+    plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
+    usable = PAGE_W - 2 * MARGIN
+    return _to_img(fig, usable, H / W)
+
+
+# ── 2. KPI Dashboard ──────────────────────────────────────────────────────────
+def _kpi_image(summary: dict) -> Image:
+    cur = config.CURRENCY_SYMBOL
+    nc  = summary.get("net_balance", 0)
+
+    cards = [
+        ("TOTAL EXPENSES",  f"{cur}{summary['total_expenses']:,.0f}",     C_SKY),
+        ("TOTAL INCOME",    f"{cur}{summary['total_income']:,.0f}",        C_GREEN),
+        ("NET BALANCE",     f"{cur}{nc:,.0f}",
+         C_GREEN if nc >= 0 else C_RED),
+        ("EXPENSE RATIO",   f"{summary['expense_ratio']:.1f}%",            C_AMBER),
+        ("DAILY AVG SPEND", f"{cur}{summary['daily_avg_spending']:,.0f}",  C_SKY),
+        ("AVG TRANSACTION", f"{cur}{summary['avg_transaction']:,.0f}",     C_GOLD),
+        ("TRANSACTIONS",    str(summary["total_transactions"]),             C_SKY),
+        ("DATE RANGE",      f"{summary['date_range_days']} days",          C_MUTED),
+    ]
+
+    COLS, ROWS = 4, 2
+    CW, CH = 2.9, 1.40
+    PAD    = 0.14
+    FW     = COLS * CW + (COLS + 1) * PAD
+    FH     = ROWS * CH + (ROWS + 1) * PAD
+
+    fig, ax = plt.subplots(figsize=(FW, FH), facecolor=C_OFFWHITE)
+    ax.set_xlim(0, FW); ax.set_ylim(0, FH); ax.axis("off")
+
+    for i, (label, value, accent) in enumerate(cards):
+        col = i % COLS
+        row = ROWS - 1 - (i // COLS)
+        x   = PAD + col * (CW + PAD)
+        y   = PAD + row * (CH + PAD)
+
+        # Drop shadow
+        ax.add_patch(FancyBboxPatch(
+            (x + 0.05, y - 0.05), CW, CH,
+            boxstyle=BS_ROUND2,
+            facecolor=C_SHADOW, edgecolor="none", zorder=1))
+        # Card — white background
+        ax.add_patch(FancyBboxPatch(
+            (x, y), CW, CH,
+            boxstyle=BS_ROUND2,
+            facecolor=C_CARD, edgecolor=C_BORDER,
+            linewidth=1.0, zorder=2))
+        # Top accent stripe (navy)
+        ax.add_patch(FancyBboxPatch(
+            (x, y + CH - 0.22), CW, 0.26,
+            boxstyle="round,pad=0.04",
+            facecolor=C_NAVY, edgecolor="none",
+            alpha=1.0, zorder=3))
+        # Colored bottom border line
+        ax.add_patch(Rectangle((x + 0.08, y), CW - 0.16, 0.06,
+                                color=accent, zorder=3))
+
+        ax.text(x + 0.16, y + CH - 0.11, label,
+                fontsize=6.5, fontweight="bold", color=C_WHITE,
+                va="center", ha="left", zorder=4, fontfamily=FONT)
+
+        if label == "NET BALANCE":
+            val_color = C_GREEN if nc >= 0 else C_RED
+        else:
+            val_color = C_TEXT
+        if len(value) <= 10:
+            fs = 17
+        elif len(value) <= 14:
+            fs = 13
+        else:
+            fs = 11
+        ax.text(x + CW / 2, y + CH / 2 - 0.06, value,
+                fontsize=fs, fontweight="bold", color=val_color,
+                va="center", ha="center", zorder=4, fontfamily=FONT)
+
+    plt.tight_layout(pad=0.1)
+    usable = PAGE_W - 2 * MARGIN
+    return _to_img(fig, usable, FH / FW)
+
+
+# ── 3. 3D Pie chart ───────────────────────────────────────────────────────────
+def _pie_image(cat_df: pd.DataFrame, width_pt: float) -> Image:
+    import matplotlib.colors as mcolors
+
     df      = cat_df.copy()
     mask    = df["percentage"] >= config.PIE_MIN_PCT
     main    = df[mask].copy()
     other_s = df[~mask]["total_amount"].sum()
-
     if other_s > 0:
         pct = other_s / df["total_amount"].sum() * 100
         main = pd.concat([main, pd.DataFrame([{
@@ -145,338 +209,346 @@ def _donut_chart_image(cat_df: pd.DataFrame, width_pt: float) -> Image:
 
     amounts = main["total_amount"].values
     clrs    = _PALETTE[:len(amounts)]
-    total   = float(sum(amounts))
+    total   = float(amounts.sum())
+    SCALE_Y = 0.55; DEPTH = 0.17; N = 300
 
-    legend_labels = [
-        f"{r.category}  {r.percentage:.1f}%"
-        for r in main.itertuples()
-    ]
+    fig, ax = plt.subplots(figsize=(5.8, 5.2), facecolor=C_OFFWHITE)
+    ax.set_facecolor(C_OFFWHITE); ax.set_aspect("auto"); ax.axis("off")
 
-    fig, ax = plt.subplots(figsize=(5.2, 4.6), facecolor="white")
-    wedges, _ = ax.pie(
-        amounts,
-        colors=clrs,
-        startangle=90,
-        wedgeprops=dict(width=0.50, edgecolor="white", linewidth=2.5),
-        counterclock=False,
-    )
+    start_deg = 90.0
+    slices = []
+    for amt in amounts:
+        sweep = amt / total * 360
+        slices.append((np.radians(start_deg), np.radians(start_deg - sweep)))
+        start_deg -= sweep
 
-    # Centre annotation
-    ax.text(0,  0.14, "Total Spent", ha="center", va="center",
-            fontsize=7.5, color="#64748B")
-    ax.text(0, -0.14,
-            f"{config.CURRENCY_SYMBOL}{total / 100_000:.1f}L",
-            ha="center", va="center",
-            fontsize=13, fontweight="bold", color="#1E293B")
+    def _darker(hex_c, f=0.42):
+        r, g, b = mcolors.to_rgb(hex_c)
+        return (r * f, g * f, b * f)
 
-    # Compact legend
-    handles = [mpatches.Patch(facecolor=c, label=l)
-               for c, l in zip(clrs, legend_labels)]
-    ax.legend(handles=handles, loc="lower center",
-              bbox_to_anchor=(0.5, -0.38),
-              ncol=2, fontsize=7.2, frameon=False,
-              handlelength=0.9, handletextpad=0.5, columnspacing=0.8)
+    order = sorted(range(len(slices)),
+                   key=lambda i: -np.sin((slices[i][0] + slices[i][1]) / 2))
+    for i in order:
+        t1, t2 = slices[i]
+        theta  = np.linspace(t1, t2, N)
+        vis    = theta[np.sin(theta) < 0.05]
+        if len(vis) < 2:
+            continue
+        xw, yw = np.cos(vis), np.sin(vis) * SCALE_Y
+        ax.fill(np.concatenate([xw, xw[::-1]]),
+                np.concatenate([yw, yw[::-1] - DEPTH]),
+                color=_darker(clrs[i]), zorder=1, linewidth=0)
 
-    ax.set_title("Spending by Category", fontsize=11, fontweight="bold",
-                 color="#1E293B", pad=8)
-    plt.tight_layout()
+    ax.add_patch(Ellipse((0, -DEPTH - 0.03), 2.15, 2.15 * SCALE_Y,
+                         color="#C8D8E8", zorder=0, alpha=0.9))
 
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=160, bbox_inches="tight",
-                facecolor="white")
-    plt.close(fig)
-    buf.seek(0)
-    return Image(buf, width=width_pt, height=width_pt * 0.88)
+    for i, (t1, t2) in enumerate(slices):
+        theta = np.linspace(t1, t2, N)
+        ax.fill(np.concatenate([[0], np.cos(theta), [0]]),
+                np.concatenate([[0], np.sin(theta) * SCALE_Y, [0]]),
+                color=clrs[i], edgecolor=C_NAVY, linewidth=1.8, zorder=3)
+
+    bbox_p = {"boxstyle": "round,pad=0.30", "fc": C_WHITE, "ec": C_BORDER,
+              "alpha": 0.96, "lw": 0.6}
+    for i, (t1, t2) in enumerate(slices):
+        mid = (t1 + t2) / 2
+        mx, my = np.cos(mid), np.sin(mid) * SCALE_Y
+        lx, ly = 1.32 * np.cos(mid), 1.32 * np.sin(mid) * SCALE_Y
+        row = main.iloc[i]
+        ax.annotate(
+            f"{row['category']}\n{row['percentage']:.1f}%",
+            xy=(0.76 * mx, 0.76 * my), xytext=(lx, ly),
+            ha="left" if mx >= 0 else "right", va="center",
+            fontsize=6.5, color=C_TEXT, bbox=bbox_p,
+            arrowprops={"arrowstyle": "-", "color": C_MUTED, "lw": 0.7}, zorder=5)
+
+    ax.set_xlim(-1.9, 1.9); ax.set_ylim(-0.95, 1.35)
+    ax.set_title("Spending by Category", fontsize=10, fontweight="bold",
+                 color=C_TEXT, pad=6, fontfamily=FONT)
+    return _to_img(fig, width_pt, 0.90)
 
 
-def _bar_chart_image(monthly_df: pd.DataFrame, width_pt: float) -> Image:
-    """Clean gradient-blue bar chart of monthly spending."""
+# ── 4. Bar chart ──────────────────────────────────────────────────────────────
+def _bar_image(monthly_df: pd.DataFrame, width_pt: float) -> Image:
     if monthly_df.empty:
-        fig, ax = plt.subplots(figsize=(5.5, 4), facecolor="white")
-        ax.text(0.5, 0.5, "No monthly data", ha="center", va="center",
-                transform=ax.transAxes, color="#64748B")
-        buf = io.BytesIO()
-        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
-        plt.close(fig)
-        buf.seek(0)
-        return Image(buf, width=width_pt, height=width_pt * 0.70)
+        fig, ax = plt.subplots(figsize=(5.5, 4.7), facecolor=C_OFFWHITE)
+        ax.text(0.5, 0.5, "No monthly data",
+                ha="center", va="center", transform=ax.transAxes, color=C_MUTED)
+        return _to_img(fig, width_pt, 0.72)
 
     labels  = monthly_df["month_label"].tolist()
     amounts = monthly_df["total_amount"].tolist()
-    n       = len(labels)
-    max_a   = max(amounts)
+    n       = len(amounts)
+    max_a   = max(amounts) if amounts else 1
+    bar_clrs = [plt.cm.Blues(0.38 + 0.57 * i / max(n - 1, 1)) for i in range(n)]
 
-    cmap       = plt.cm.Blues
-    bar_colors = [cmap(0.35 + 0.55 * i / max(1, n - 1)) for i in range(n)]
+    fig, ax = plt.subplots(figsize=(max(5.5, n * 0.78), 4.7), facecolor=C_OFFWHITE)
+    ax.set_facecolor(C_OFFWHITE)
 
-    fig, ax = plt.subplots(figsize=(max(5.5, n * 0.80), 4.4), facecolor="white")
-    ax.set_facecolor("#F8FAFC")
-
-    bars = ax.bar(range(n), amounts, color=bar_colors,
-                  edgecolor="none", width=0.62, zorder=3)
+    bars = ax.bar(range(n), amounts, color=bar_clrs,
+                  edgecolor="none", width=0.65, zorder=3)
 
     for bar, val in zip(bars, amounts):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            bar.get_height() + max_a * 0.015,
-            f"{config.CURRENCY_SYMBOL}{val / 1000:.0f}K",
-            ha="center", va="bottom",
-            fontsize=7, fontweight="bold", color="#1E293B",
-        )
+        ax.text(bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + max_a * 0.015,
+                f"{config.CURRENCY_SYMBOL}{val / 1000:.0f}K",
+                ha="center", va="bottom", fontsize=6.8,
+                fontweight="bold", color=C_TEXT)
 
     ax.set_xticks(range(n))
-    ax.set_xticklabels(labels, rotation=35, ha="right",
-                       fontsize=7.5, color="#64748B")
-    ax.yaxis.set_major_formatter(
-        matplotlib.ticker.FuncFormatter(
-            lambda v, _: f"{config.CURRENCY_SYMBOL}{v / 1000:.0f}K"
-        )
-    )
-    ax.tick_params(axis="y", colors="#64748B", labelsize=7.5)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.spines["left"].set_color("#E2E8F0")
-    ax.spines["bottom"].set_color("#E2E8F0")
-    ax.grid(axis="y", alpha=0.5, linestyle="--", color="#E2E8F0", zorder=0)
-    ax.set_title("Monthly Spending Trend", fontsize=11, fontweight="bold",
-                 color="#1E293B", pad=10)
-
+    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=7, color=C_MUTED)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(
+        lambda v, _: f"{config.CURRENCY_SYMBOL}{v / 1000:.0f}K"))
+    ax.tick_params(axis="y", colors=C_MUTED, labelsize=7)
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+    ax.grid(axis="y", alpha=0.25, linestyle="--", color=C_BORDER, zorder=0)
+    ax.set_title("Monthly Spending Trend", fontsize=10, fontweight="bold",
+                 color=C_TEXT, pad=8, fontfamily=FONT)
     plt.tight_layout()
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=160, bbox_inches="tight",
-                facecolor="white")
-    plt.close(fig)
-    buf.seek(0)
-    return Image(buf, width=width_pt, height=width_pt * 0.72)
+    return _to_img(fig, width_pt, 0.72)
 
 
-# ── Flowable builders ─────────────────────────────────────────────────────────
+def _col_tx(cx: float, cw: float, align: str) -> float:
+    """Return the text x-anchor for a column given its alignment."""
+    if align == "center":
+        return cx + cw / 2
+    if align == "right":
+        return cx + cw - 0.10
+    return cx + 0.15
 
-def _header_flowable(styles: dict, summary: dict) -> Table:
-    """Dark-slate banner: title · subtitle · generated date."""
-    today    = date.today().strftime("%d %B %Y")
-    d_range  = summary.get("date_range_days", 0)
-    data = [
-        [Paragraph("Personal Expense Report", styles["h_title"])],
-        [Paragraph("Comprehensive Financial Analysis &amp; Insights",
-                   styles["h_sub"])],
-        [Paragraph(f"Generated {today}  ·  Data span: {d_range} days",
-                   styles["h_date"])],
+
+def _pct_color(pct: float) -> str:
+    if pct < 15:
+        return C_GREEN
+    if pct < 30:
+        return C_AMBER
+    return C_RED
+
+
+# ── 5. Category table ─────────────────────────────────────────────────────────
+_CAT_COLS = [
+    ("#",             0.00, 0.55, "center"),
+    ("Category",      0.55, 2.30, "left"),
+    ("Total Amount",  2.85, 2.20, "right"),
+    ("Transactions",  5.05, 1.55, "center"),
+    ("Avg / Txn",     6.60, 1.80, "right"),
+    ("% Share",       8.40, 1.60, "right"),
+]
+
+
+def _cell_color(j: int, pct_color: str) -> str:
+    if j == 1:
+        return C_NAVY
+    if j == 5:
+        return pct_color
+    return "#374151"
+
+
+def _draw_cat_row(ax, idx: int, row, y: float, row_h: float,
+                  max_amt: float, cur: str) -> None:
+    bg = C_OFFWHITE if idx % 2 == 0 else C_LIGHT
+    ax.add_patch(Rectangle((0, y), 10.0, row_h, color=bg, zorder=1))
+    bar_w = (row["total_amount"] / max_amt) * 2.0
+    ax.add_patch(Rectangle((2.85, y + row_h * 0.18), bar_w, row_h * 0.64,
+                            color=C_SKY, alpha=0.18, zorder=2))
+    pct       = row["percentage"]
+    pct_color = _pct_color(pct)
+    values = [
+        str(idx + 1), row["category"],
+        f"{cur}{row['total_amount']:,.0f}",
+        str(int(row["transaction_count"])),
+        f"{cur}{row['avg_per_transaction']:,.0f}",
+        f"{pct:.1f}%",
     ]
-    t = Table(data, colWidths=["100%"])
-    t.setStyle(TableStyle([
-        ("BACKGROUND",    (0, 0), (-1, -1), DARK_BG),
-        ("TOPPADDING",    (0, 0), (0, 0),   18),
-        ("TOPPADDING",    (0, 1), (0, 1),   4),
-        ("TOPPADDING",    (0, 2), (0, 2),   4),
-        ("BOTTOMPADDING", (0, 2), (0, 2),   14),
-        ("BOTTOMPADDING", (0, 0), (0, 1),   0),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 20),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 20),
-        ("LINEBELOW",     (0, 2), (-1, 2),  3, ACCENT),
-    ]))
-    return t
+    for j, (val, (_, cx, cw, align)) in enumerate(zip(values, _CAT_COLS)):
+        ax.text(_col_tx(cx, cw, align), y + row_h / 2, val,
+                fontsize=8, color=_cell_color(j, pct_color),
+                fontweight="bold" if j in (1, 5) else "normal",
+                ha=align, va="center", zorder=3, fontfamily=FONT)
+    ax.axhline(y, color=C_BORDER, lw=0.4, zorder=2)
 
 
-def _kpi_row(metrics: list, accents: list, styles: dict, col_w: float) -> Table:
-    """
-    4 KPI metric cards in a single row.
-
-    metrics – list of (label_str, value_str)  or  (label_str, value_str, style)
-    accents – list of 4 HexColor values for the top stripe
-    """
-    stripe = [Paragraph("", styles["td_m"])] * 4
-    labels = [Paragraph(m[0].upper(), styles["kpi_lbl"]) for m in metrics]
-    values = []
-    for m in metrics:
-        v      = m[1]
-        vstyle = (m[2] if len(m) > 2 and m[2] is not None
-                  else styles["kpi_val"] if len(v) <= 12
-                  else styles["kpi_val_sm"])
-        values.append(Paragraph(v, vstyle))
-
-    t = Table([stripe, labels, values],
-              colWidths=[col_w] * 4,
-              rowHeights=[5, None, None])
-    t.setStyle(TableStyle([
-        ("TOPPADDING",    (0, 0), (-1, -1), 0),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 10),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 8),
-        ("TOPPADDING",    (0, 1), (-1, 1),  8),
-        ("TOPPADDING",    (0, 2), (-1, 2),  3),
-        ("BOTTOMPADDING", (0, 2), (-1, 2),  10),
-        ("BACKGROUND",    (0, 1), (-1, -1), WHITE),
-        # Individual accent stripes
-        ("BACKGROUND", (0, 0), (0, 0), accents[0]),
-        ("BACKGROUND", (1, 0), (1, 0), accents[1]),
-        ("BACKGROUND", (2, 0), (2, 0), accents[2]),
-        ("BACKGROUND", (3, 0), (3, 0), accents[3]),
-        # Inter-card dividers
-        ("LINEAFTER",  (0, 0), (0, -1), 0.6, BORDER),
-        ("LINEAFTER",  (1, 0), (1, -1), 0.6, BORDER),
-        ("LINEAFTER",  (2, 0), (2, -1), 0.6, BORDER),
-        ("BOX",        (0, 0), (-1, -1), 0.5, BORDER),
-    ]))
-    return t
-
-
-def _category_table(cat_df: pd.DataFrame, styles: dict) -> Table:
-    """Clean category breakdown table."""
-    cur    = config.CURRENCY_SYMBOL
-    header = ["#", "Category", "Total Amount", "Transactions",
-              "Avg / Txn", "% Share"]
-    data   = [[Paragraph(h, styles["th"]) for h in header]]
-
-    for idx, row in cat_df.iterrows():
-        data.append([
-            Paragraph(str(idx + 1),                          styles["td_m"]),
-            Paragraph(row["category"],                       styles["td"]),
-            Paragraph(f"{cur}{row['total_amount']:,.2f}",    styles["td_r"]),
-            Paragraph(str(int(row["transaction_count"])),    styles["td_r"]),
-            Paragraph(f"{cur}{row['avg_per_transaction']:,.2f}", styles["td_r"]),
-            Paragraph(f"{row['percentage']:.1f}%",           styles["td_pct"]),
-        ])
-
-    col_w = [0.9*cm, 4.0*cm, 3.8*cm, 3.0*cm, 3.2*cm, 2.5*cm]
-    t = Table(data, colWidths=col_w, repeatRows=1)
-    t.setStyle(TableStyle([
-        ("BACKGROUND",     (0, 0), (-1, 0),  DARK_BG),
-        ("TOPPADDING",     (0, 0), (-1, 0),  7),
-        ("BOTTOMPADDING",  (0, 0), (-1, 0),  7),
-        ("LEFTPADDING",    (0, 0), (-1, 0),  8),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [WHITE, CARD_BG]),
-        ("TOPPADDING",     (0, 1), (-1, -1), 6),
-        ("BOTTOMPADDING",  (0, 1), (-1, -1), 6),
-        ("LEFTPADDING",    (0, 1), (-1, -1), 8),
-        ("RIGHTPADDING",   (0, 0), (-1, -1), 8),
-        ("ALIGN",          (2, 1), (-1, -1), "RIGHT"),
-        ("LINEBELOW",      (0, 0), (-1, -1), 0.3, BORDER),
-        ("BOX",            (0, 0), (-1, -1), 0.5, LGREY),
-    ]))
-    return t
-
-
-def _insights_table(results: dict, styles: dict, usable_w: float) -> Table:
-    """2 × 3 grid of key quick-facts in a highlighted box."""
+def _category_image(cat_df: pd.DataFrame, width_pt: float) -> Image:
     cur   = config.CURRENCY_SYMBOL
-    s     = results["summary"]
+    rows  = len(cat_df)
+    W     = 10.0
+    ROW_H = 0.46
+    HDR_H = 0.58
+    FH    = HDR_H + rows * ROW_H + 0.10
+
+    fig, ax = plt.subplots(figsize=(W, FH), facecolor=C_OFFWHITE)
+    ax.set_xlim(0, W); ax.set_ylim(0, FH); ax.axis("off")
+
+    # Header
+    ax.add_patch(Rectangle((0, FH - HDR_H), W, HDR_H, color=C_NAVY, zorder=2))
+    for label, cx, cw, align in _CAT_COLS:
+        tx = _col_tx(cx, cw, align)
+        ax.text(tx, FH - HDR_H / 2, label,
+                fontsize=8.5, fontweight="bold", color=C_WHITE,
+                ha=align, va="center", zorder=3, fontfamily=FONT)
+    ax.add_patch(Rectangle((0, FH - HDR_H - 0.05), W, 0.05, color=C_GOLD, zorder=4))
+
+    max_amt = cat_df["total_amount"].max()
+    for idx, (_, row) in enumerate(cat_df.iterrows()):
+        y = FH - HDR_H - (idx + 1) * ROW_H
+        _draw_cat_row(ax, idx, row, y, ROW_H, max_amt, cur)
+
+    ax.add_patch(Rectangle((0, 0), W, FH, fill=False,
+                            edgecolor="#C0CADA", lw=1.0, zorder=5))
+    plt.tight_layout(pad=0)
+    return _to_img(fig, width_pt, FH / W)
+
+
+
+# ── 6. Insights grid ──────────────────────────────────────────────────────────
+def _insights_image(results: dict, width_pt: float) -> Image:
+    cur = config.CURRENCY_SYMBOL
+    s   = results["summary"]
     facts = [
-        ("Top Category",  results["top_category"]),
-        ("Max Expense",   f"{cur}{s['max_transaction']:,.2f}"),
-        ("Busiest Day",   results["busiest_day"]),
-        ("Min Expense",   f"{cur}{s['min_transaction']:,.2f}"),
-        ("Spending Trend", results["trend"].capitalize()),
-        ("Savings Rate",  f"{max(0.0, 100 - s['expense_ratio']):.1f}%"),
+        ("TOP CATEGORY",   results["top_category"],                    C_SKY),
+        ("MAX EXPENSE",    f"{cur}{s['max_transaction']:,.0f}",        C_RED),
+        ("BUSIEST DAY",    results["busiest_day"],                     C_GOLD),
+        ("MIN EXPENSE",    f"{cur}{s['min_transaction']:,.0f}",        C_GREEN),
+        ("SPENDING TREND", results["trend"].upper(),                   C_AMBER),
+        ("SAVINGS RATE",   f"{max(0.0, 100 - s['expense_ratio']):.1f}%", C_GREEN),
     ]
 
-    def _cell(label: str, value: str) -> Paragraph:
-        return Paragraph(
-            f"<font size='7.5' color='#64748B'>{label.upper()}</font>"
-            f"<br/><font size='10' face='Helvetica-Bold'>{value}</font>",
-            styles["body"],
-        )
+    COLS, ROWS = 3, 2
+    CW, CH = 3.3, 1.30
+    PAD    = 0.14
+    FW = COLS * CW + (COLS + 1) * PAD
+    FH = ROWS * CH + (ROWS + 1) * PAD
 
-    # Build 3 rows × 2 cols
-    half = usable_w / 2
-    data = [
-        [_cell(facts[0][0], facts[0][1]), _cell(facts[1][0], facts[1][1])],
-        [_cell(facts[2][0], facts[2][1]), _cell(facts[3][0], facts[3][1])],
-        [_cell(facts[4][0], facts[4][1]), _cell(facts[5][0], facts[5][1])],
-    ]
-    t = Table(data, colWidths=[half, half])
-    t.setStyle(TableStyle([
-        ("BACKGROUND",    (0, 0), (-1, -1), STRIPE_BG),
-        ("BOX",           (0, 0), (-1, -1), 0.5, BORDER),
-        ("LINEBELOW",     (0, 0), (-1, -1), 0.3, BORDER),
-        ("LINEAFTER",     (0, 0), (0, -1),  0.3, BORDER),
-        ("TOPPADDING",    (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 14),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 8),
-    ]))
-    return t
+    fig, ax = plt.subplots(figsize=(FW, FH), facecolor=C_OFFWHITE)
+    ax.set_xlim(0, FW); ax.set_ylim(0, FH); ax.axis("off")
+
+    for i, (label, value, accent) in enumerate(facts):
+        col = i % COLS
+        row = ROWS - 1 - (i // COLS)
+        x   = PAD + col * (CW + PAD)
+        y   = PAD + row * (CH + PAD)
+
+        ax.add_patch(FancyBboxPatch(
+            (x + 0.04, y - 0.04), CW, CH,
+            boxstyle=BS_ROUND,
+            facecolor=C_SHADOW, edgecolor="none", zorder=1))
+        ax.add_patch(FancyBboxPatch(
+            (x, y), CW, CH,
+            boxstyle=BS_ROUND,
+            facecolor=C_CARD, edgecolor=accent,
+            linewidth=1.3, zorder=2))
+
+        # Left accent bar
+        ax.add_patch(Rectangle((x, y), 0.11, CH, color=accent, zorder=3))
+
+        ax.text(x + 0.24, y + CH * 0.72, label,
+                fontsize=6.5, color=C_MUTED, fontweight="bold",
+                va="center", ha="left", zorder=4, fontfamily=FONT)
+        ax.text(x + 0.24, y + CH * 0.30, value,
+                fontsize=12, color=C_TEXT, fontweight="bold",
+                va="center", ha="left", zorder=4, fontfamily=FONT)
+
+    plt.tight_layout(pad=0.1)
+    return _to_img(fig, width_pt, FH / FW)
 
 
-def _rec_card(rec: dict, idx: int, styles: dict, usable_w: float) -> KeepTogether:
-    """
-    Recommendation card with a priority-coloured left border.
+# ── 7. Recommendation cards ───────────────────────────────────────────────────
+def _rec_image(recs: list, total_savings: float, width_pt: float) -> Image:
+    cur  = config.CURRENCY_SYMBOL
+    PMAP = {"High": C_RED, "Medium": C_AMBER, "Low": C_GREEN}
 
-    Layout:
-      ┌──┬──────────────────────────────────────┐
-      │  │ [BADGE]  Category name    Save ₹xxx  │
-      │  ├──────────────────────────────────────┤
-      │  │ Suggestion text …                    │
-      └──┴──────────────────────────────────────┘
-    """
-    cur       = config.CURRENCY_SYMBOL
-    pri_color = {"High": DANGER, "Medium": AMBER, "Low": SUCCESS}[rec["priority"]]
-    content_w = usable_w - 0.35 * cm
+    CW  = 10.0
+    RH  = 1.20
+    PAD = 0.13
+    FH  = len(recs) * (RH + PAD) + PAD + 0.58
 
-    # Badge cell
-    badge_t = Table(
-        [[Paragraph(rec["priority"].upper(), styles["rec_badge"])]],
-        colWidths=[1.5 * cm], rowHeights=[14],
-    )
-    badge_t.setStyle(TableStyle([
-        ("BACKGROUND",    (0, 0), (-1, -1), pri_color),
-        ("TOPPADDING",    (0, 0), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 4),
-    ]))
+    fig, ax = plt.subplots(figsize=(CW, FH), facecolor=C_OFFWHITE)
+    ax.set_xlim(0, CW); ax.set_ylim(0, FH); ax.axis("off")
 
-    cat_w  = content_w - 1.7 * cm - 4.6 * cm
-    hdr_t  = Table(
-        [[badge_t,
-          Paragraph(f"{idx}. {rec['category']}", styles["rec_cat"]),
-          Paragraph(f"Save {cur}{rec['potential_savings']:,.0f}",
-                    styles["rec_saving"])]],
-        colWidths=[1.7 * cm, cat_w, 4.6 * cm],
-    )
-    hdr_t.setStyle(TableStyle([
-        ("VALIGN",        (0, 0), (-1, -1), "MIDDLE"),
-        ("BACKGROUND",    (0, 0), (-1, -1), CARD_BG),
-        ("TOPPADDING",    (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 8),
-        ("ALIGN",         (2, 0), (2, 0),   "RIGHT"),
-    ]))
+    for i, rec in enumerate(recs):
+        y      = FH - 0.10 - (i + 1) * (RH + PAD)
+        accent = PMAP.get(rec["priority"], C_SKY)
 
-    body_t = Table(
-        [[Paragraph(rec["suggestion"], styles["rec_body"])]],
-        colWidths=[content_w],
-    )
-    body_t.setStyle(TableStyle([
-        ("BACKGROUND",    (0, 0), (-1, -1), WHITE),
-        ("TOPPADDING",    (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 8),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 8),
-    ]))
+        # Shadow + card
+        ax.add_patch(FancyBboxPatch(
+            (0.05, y - 0.05), CW - 0.10, RH,
+            boxstyle=BS_ROUND,
+            facecolor=C_SHADOW, edgecolor="none", zorder=1))
+        ax.add_patch(FancyBboxPatch(
+            (0, y), CW - 0.10, RH,
+            boxstyle=BS_ROUND,
+            facecolor=C_CARD, edgecolor="none", zorder=2))
 
-    # Wrap with coloured left bar
-    card = Table(
-        [[Paragraph("", styles["td_m"]), hdr_t],
-         [Paragraph("", styles["td_m"]), body_t]],
-        colWidths=[0.35 * cm, content_w],
-    )
-    card.setStyle(TableStyle([
-        ("BACKGROUND",    (0, 0), (0, -1), pri_color),
-        ("TOPPADDING",    (0, 0), (-1, -1), 0),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-        ("LEFTPADDING",   (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING",  (0, 0), (-1, -1), 0),
-        ("BOX",           (0, 0), (-1, -1), 0.5, BORDER),
-    ]))
-    return KeepTogether([card, Spacer(1, 0.3 * cm)])
+        # Left priority bar
+        ax.add_patch(Rectangle((0, y), 0.24, RH, color=accent, zorder=3))
+
+        # Priority badge
+        ax.add_patch(FancyBboxPatch(
+            (0.36, y + RH - 0.33), 1.05, 0.26,
+            boxstyle="round,pad=0.04",
+            facecolor=accent, edgecolor="none", alpha=0.92, zorder=4))
+        ax.text(0.885, y + RH - 0.20,
+                rec["priority"].upper(),
+                fontsize=6.5, fontweight="bold", color=C_WHITE,
+                ha="center", va="center", zorder=5, fontfamily=FONT)
+
+        # Category name + savings
+        ax.text(1.55, y + RH - 0.20,
+                f"{i + 1}.  {rec['category']}",
+                fontsize=10, fontweight="bold", color=C_TEXT,
+                va="center", ha="left", zorder=5, fontfamily=FONT)
+        ax.text(CW - 0.24, y + RH - 0.20,
+                f"Save  {cur}{rec['potential_savings']:,.0f}",
+                fontsize=9.5, fontweight="bold", color=C_GREEN,
+                va="center", ha="right", zorder=5, fontfamily=FONT)
+
+        # Divider
+        ax.axhline(y + RH - 0.40, xmin=0.035, xmax=0.97,
+                   color=C_BORDER, lw=0.5, zorder=4)
+
+        # Suggestion text (truncate to fit)
+        suggestion = rec["suggestion"]
+        if len(suggestion) > 115:
+            suggestion = suggestion[:112] + "..."
+        ax.text(0.36, y + RH * 0.33, suggestion,
+                fontsize=7.5, color=C_MUTED,
+                va="center", ha="left", zorder=5, fontfamily=FONT)
+
+    # Total savings footer
+    fy = 0.02
+    ax.add_patch(FancyBboxPatch(
+        (0, fy), CW - 0.10, 0.50,
+        boxstyle="round,pad=0.06",
+        facecolor=C_LIGHT, edgecolor=C_GREEN, linewidth=1.2, zorder=2))
+    ax.add_patch(Rectangle((0, fy), 0.24, 0.50, color=C_GREEN, zorder=3))
+    ax.text(0.36, fy + 0.25,
+            f"Total potential savings across all {len(recs)} recommendations:   "
+            f"{cur}{total_savings:,.0f}",
+            fontsize=9, fontweight="bold", color=C_GREEN,
+            va="center", ha="left", zorder=4, fontfamily=FONT)
+
+    plt.tight_layout(pad=0)
+    return _to_img(fig, width_pt, FH / CW)
+
+
+# ── Section title banner ──────────────────────────────────────────────────────
+def _section_title(text: str) -> Image:
+    W, H = 10.0, 0.55
+    fig, ax = plt.subplots(figsize=(W, H), facecolor=C_OFFWHITE)
+    ax.set_xlim(0, W); ax.set_ylim(0, H); ax.axis("off")
+    ax.add_patch(Rectangle((0, 0), W, H, color=C_OFFWHITE))
+    ax.add_patch(Rectangle((0, H * 0.12), 0.10, H * 0.76, color=C_GOLD, zorder=2))
+    ax.text(0.24, H / 2, text,
+            fontsize=11.5, fontweight="bold", color=C_NAVY,
+            va="center", ha="left", zorder=3, fontfamily=FONT)
+    plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
+    usable = PAGE_W - 2 * MARGIN
+    return _to_img(fig, usable, H / W)
 
 
 # ── Document assembly ─────────────────────────────────────────────────────────
-
 def generate_report(results: dict, output_path: str | None = None) -> str:
-    """Build the full PDF and return its absolute path."""
     os.makedirs(config.OUTPUT_DIR, exist_ok=True)
     if output_path is None:
         output_path = os.path.join(
@@ -484,84 +556,52 @@ def generate_report(results: dict, output_path: str | None = None) -> str:
             f"expense_report_{date.today().isoformat()}.pdf",
         )
 
-    styles  = _build_styles()
-    summary = results["summary"]
-    cat_df  = results["category_df"]
-    m_df    = results["monthly_df"]
-    recs    = results["recommendations"]
-
-    PAGE_W, PAGE_H = A4
-    margin   = 1.6 * cm
-    usable_w = PAGE_W - 2 * margin
+    summary  = results["summary"]
+    cat_df   = results["category_df"]
+    m_df     = results["monthly_df"]
+    recs     = results["recommendations"]
+    usable_w = PAGE_W - 2 * MARGIN
 
     def _draw_footer(canvas, doc):
         canvas.saveState()
-        canvas.setFont("Helvetica", 7.5)
-        canvas.setFillColor(MUTED)
+        canvas.setFont("DVS", 7)
+        canvas.setFillColorRGB(0.58, 0.64, 0.72)
         canvas.drawCentredString(
-            PAGE_W / 2, 0.72 * cm,
+            PAGE_W / 2, 0.60 * cm,
             f"Personal Expense Report  ·  Page {doc.page}  ·  "
             f"Generated {date.today().strftime('%d %B %Y')}",
         )
-        canvas.setStrokeColor(BORDER)
+        canvas.setStrokeColorRGB(0.80, 0.85, 0.90)
         canvas.setLineWidth(0.4)
-        canvas.line(margin, 1.0 * cm, PAGE_W - margin, 1.0 * cm)
+        canvas.line(MARGIN, 0.88 * cm, PAGE_W - MARGIN, 0.88 * cm)
         canvas.restoreState()
 
     doc = BaseDocTemplate(
         output_path, pagesize=A4,
-        leftMargin=margin, rightMargin=margin,
-        topMargin=margin, bottomMargin=1.35 * cm,
+        leftMargin=MARGIN, rightMargin=MARGIN,
+        topMargin=MARGIN, bottomMargin=1.1 * cm,
     )
-    frame    = Frame(margin, 1.35 * cm, usable_w, PAGE_H - margin - 1.35 * cm)
+    frame    = Frame(MARGIN, 1.1 * cm, usable_w, PAGE_H - MARGIN - 1.1 * cm)
     template = PageTemplate(id="main", frames=[frame], onPage=_draw_footer)
     doc.addPageTemplates([template])
 
     story = []
-    cur   = config.CURRENCY_SYMBOL
 
-    # ── Page 1: Header ───────────────────────────────────────────────────
-    story.append(_header_flowable(styles, summary))
-    story.append(Spacer(1, 0.4 * cm))
+    # ── Page 1: Header + KPI + Charts ────────────────────────────────────
+    story.append(_header_image(summary))
+    story.append(Spacer(1, 0.28 * cm))
+    story.append(_section_title("1.  Financial Snapshot"))
+    story.append(Spacer(1, 0.12 * cm))
+    story.append(_kpi_image(summary))
+    story.append(Spacer(1, 0.30 * cm))
+    story.append(_section_title("2.  Visual Analysis"))
+    story.append(Spacer(1, 0.12 * cm))
 
-    # ── Page 1: KPI Cards ────────────────────────────────────────────────
-    story.append(Paragraph("1.  Financial Snapshot", styles["section"]))
-    story.append(HRFlowable(width="100%", thickness=1,
-                             color=BORDER, spaceAfter=5))
-
-    nc   = summary.get("net_balance", 0)
-    nc_s = styles["kpi_pos"] if nc >= 0 else styles["kpi_neg"]
-    col_w = (usable_w - 0.9 * cm) / 4
-
-    story.append(_kpi_row([
-        ("Total Expenses",  f"{cur}{summary['total_expenses']:,.0f}"),
-        ("Total Income",    f"{cur}{summary['total_income']:,.0f}"),
-        ("Net Balance",     f"{cur}{nc:,.0f}", nc_s),
-        ("Expense Ratio",   f"{summary['expense_ratio']:.1f}%"),
-    ], _ACCENTS[0:4], styles, col_w))
-
-    story.append(Spacer(1, 0.22 * cm))
-
-    story.append(_kpi_row([
-        ("Daily Avg Spend",  f"{cur}{summary['daily_avg_spending']:,.0f}"),
-        ("Avg Transaction",  f"{cur}{summary['avg_transaction']:,.0f}"),
-        ("Transactions",     str(summary["total_transactions"])),
-        ("Date Range",       f"{summary['date_range_days']} days"),
-    ], _ACCENTS[4:8], styles, col_w))
-
-    story.append(Spacer(1, 0.4 * cm))
-
-    # ── Page 1: Charts ───────────────────────────────────────────────────
-    story.append(Paragraph("2.  Visual Analysis", styles["section"]))
-    story.append(HRFlowable(width="100%", thickness=1,
-                             color=BORDER, spaceAfter=5))
-
-    chart_w = (usable_w - 0.5 * cm) / 2
+    chart_w = (usable_w - 0.4 * cm) / 2
     if not cat_df.empty and not m_df.empty:
         charts = Table(
-            [[_donut_chart_image(cat_df, chart_w),
-              _bar_chart_image(m_df, chart_w)]],
-            colWidths=[chart_w + 0.25 * cm, chart_w + 0.25 * cm],
+            [[_pie_image(cat_df, chart_w), _bar_image(m_df, chart_w)]],
+            colWidths=[chart_w + 0.2 * cm, chart_w + 0.2 * cm],
         )
         charts.setStyle(TableStyle([
             ("ALIGN",        (0, 0), (-1, -1), "CENTER"),
@@ -571,76 +611,27 @@ def generate_report(results: dict, output_path: str | None = None) -> str:
         ]))
         story.append(charts)
     elif not cat_df.empty:
-        story.append(_donut_chart_image(cat_df, usable_w * 0.65))
+        story.append(_pie_image(cat_df, usable_w * 0.65))
     elif not m_df.empty:
-        story.append(_bar_chart_image(m_df, usable_w))
+        story.append(_bar_image(m_df, usable_w))
 
-    # ── Page 2 ───────────────────────────────────────────────────────────
+    # ── Page 2: Category table + Insights ────────────────────────────────
     story.append(PageBreak())
-
-    # Category breakdown
-    story.append(Paragraph("3.  Detailed Category Breakdown", styles["section"]))
-    story.append(HRFlowable(width="100%", thickness=1,
-                             color=BORDER, spaceAfter=5))
+    story.append(_section_title("3.  Detailed Category Breakdown"))
+    story.append(Spacer(1, 0.14 * cm))
     if not cat_df.empty:
-        story.append(_category_table(cat_df, styles))
-    else:
-        story.append(Paragraph("No expense data available.", styles["body"]))
+        story.append(_category_image(cat_df, usable_w))
+    story.append(Spacer(1, 0.36 * cm))
+    story.append(_section_title("4.  Key Insights"))
+    story.append(Spacer(1, 0.14 * cm))
+    story.append(_insights_image(results, usable_w))
 
-    story.append(Spacer(1, 0.45 * cm))
-
-    # Key insights
-    story.append(Paragraph("4.  Key Insights", styles["section"]))
-    story.append(HRFlowable(width="100%", thickness=1,
-                             color=BORDER, spaceAfter=5))
-    story.append(_insights_table(results, styles, usable_w))
-
-    story.append(Spacer(1, 0.45 * cm))
-
-    # Recommendations
-    story.append(Paragraph("5.  Cost-Reduction Recommendations", styles["section"]))
-    story.append(HRFlowable(width="100%", thickness=1,
-                             color=BORDER, spaceAfter=5))
-
+    # ── Page 3: Recommendations ───────────────────────────────────────────
+    story.append(PageBreak())
+    story.append(_section_title("5.  Cost-Reduction Recommendations"))
+    story.append(Spacer(1, 0.14 * cm))
     if recs:
-        for i, rec in enumerate(recs, 1):
-            story.append(_rec_card(rec, i, styles, usable_w))
-
-        total_sav = results["total_potential_savings"]
-        sum_row   = Table(
-            [[Paragraph(
-                f"Combined potential savings across all recommendations: "
-                f"<b>{cur}{total_sav:,.0f}</b>",
-                styles["body"],
-            )]],
-            colWidths=[usable_w],
-        )
-        sum_row.setStyle(TableStyle([
-            ("BACKGROUND",    (0, 0), (-1, -1), STRIPE_BG),
-            ("BOX",           (0, 0), (-1, -1), 0.5, BORDER),
-            ("LEFTPADDING",   (0, 0), (-1, -1), 14),
-            ("TOPPADDING",    (0, 0), (-1, -1), 9),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
-        ]))
-        story.append(Spacer(1, 0.1 * cm))
-        story.append(sum_row)
-    else:
-        ok_row = Table(
-            [[Paragraph(
-                "Excellent financial discipline — no significant "
-                "spending concerns detected.",
-                styles["body"],
-            )]],
-            colWidths=[usable_w],
-        )
-        ok_row.setStyle(TableStyle([
-            ("BACKGROUND",    (0, 0), (-1, -1), HexColor("#ECFDF5")),
-            ("BOX",           (0, 0), (-1, -1), 0.8, SUCCESS),
-            ("LEFTPADDING",   (0, 0), (-1, -1), 14),
-            ("TOPPADDING",    (0, 0), (-1, -1), 9),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
-        ]))
-        story.append(ok_row)
+        story.append(_rec_image(recs, results["total_potential_savings"], usable_w))
 
     doc.build(story)
     return os.path.abspath(output_path)
