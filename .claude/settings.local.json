@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -X utf8 -c \":*)",
+      "Bash(python -X utf8 convert_bank_statement.py --file dfdsf.xls)",
+      "Bash(pip show:*)",
+      "Bash(python -c \"import xlwt; print\\(xlwt.__version__\\)\")",
+      "Bash(python -X utf8 create_sample_data.py)",
+      "Bash(python -X utf8 main.py)",
+      "Bash(python create_sample_data.py)"
+    ]
+  }
+}
