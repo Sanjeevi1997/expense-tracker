@@ -85,7 +85,7 @@ for m_idx, (year, month) in enumerate(MONTHS):
     # ── Salary on 1st ───────────────────────────────────────────────────────
     transactions.append({
         "date":        date(year, month, 1).strftime("%Y-%m-%d"),
-        "amount":      85_000,
+        "amount":      1_15_000,
         "category":    "Salary",
         "description": "Salary Credit",
         "type":        "credit",
